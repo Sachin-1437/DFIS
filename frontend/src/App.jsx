@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Alert,
   AppBar,
   Box,
   Button,
@@ -9,6 +10,7 @@ import {
   IconButton,
   LinearProgress,
   Paper,
+  Snackbar,
   Stack,
   Tab,
   Table,
@@ -59,6 +61,7 @@ import { useAuth } from "./auth/AuthContext.jsx";
 import { NewCaseModal, IngestModal, AcquireModal, LlmConfigModal } from "./components/Modals.jsx";
 import { escapeHtml, riskClass, sourceColor, formatClassification, parseForensicAnswer } from "./utils/forensicParser.js";
 import { filterTimelineForCase, createLoadSequencer } from "./utils/caseTimeline.js";
+import { downloadCaseReport, reportErrorMessage } from "./utils/reportDownload.js";
 import { api } from "./utils/api.js";
 
 async function queryLocalOllamaFromBrowser(baseUrl, model, messages, temperature = 0.1) {
@@ -127,6 +130,9 @@ export default function App() {
   //   idle → no case selected | loading → fetching | ready → data shown | error → fetch failed
   const [timelineStatus, setTimelineStatus] = useState("idle");
   const [timelineError, setTimelineError] = useState(null);
+  // Authenticated PDF report download: in-progress flag + user-facing error
+  // (loading state, duplicate-click guard and error surfacing).
+  const [reportDownload, setReportDownload] = useState({ loading: false, error: null });
   const [evidenceList, setEvidenceList] = useState([]);
   const [graph, setGraph] = useState({ nodes: [], edges: [] });
   const [inv, setInv] = useState(null);
@@ -742,6 +748,33 @@ export default function App() {
   const isCaseAuthorized = headerCase ? hasCaseAccess(headerCase.case_number) : true;
   const isAdmin = currentUser?.role === "ADMIN";
 
+  // AUTHENTICATED REPORT DOWNLOAD (replaces the raw <a href> navigation that
+  // could never carry the Authorization header and always received401).
+  const handleDownloadReport = async () => {
+    // Duplicate-click guard: ignore clicks while a download is in progress.
+    if (reportDownload.loading || !active) return;
+    setReportDownload({ loading: true, error: null });
+    try {
+      const result = await downloadCaseReport(active);
+      // Audit entry is recorded only after a successful export (no false
+      // "exported" records for failed/forbidden downloads).
+      addAuditLog(
+        "REPORT_EXPORTED",
+        "REPORT",
+        headerCase?.case_number,
+        `Exported investigation report PDF (${result.filename})`
+      );
+      setReportDownload({ loading: false, error: null });
+    } catch (err) {
+      //401 → the api() helper already ran the session-expiry handler;
+      //403 and server errors surface as a clear message (never as a PDF).
+      setReportDownload({
+        loading: false,
+        error: reportErrorMessage(err, headerCase?.case_number),
+      });
+    }
+  };
+
   // INITIAL AUTH LOADING SCREEN
   if (isLoading) {
     return (
@@ -1036,10 +1069,15 @@ export default function App() {
               <Button
                 variant="outlined"
                 size="small"
-                href={`/api/cases/${active}/report`}
-                target="_blank"
-                onClick={() => addAuditLog("REPORT_EXPORTED", "REPORT", headerCase?.case_number, "Exported investigation report PDF")}
-                startIcon={<DescriptionIcon sx={{ fontSize: 13 }} />}
+                onClick={handleDownloadReport}
+                disabled={reportDownload.loading}
+                startIcon={
+                  reportDownload.loading ? (
+                    <CircularProgress size={12} sx={{ color: "#3dffae" }} />
+                  ) : (
+                    <DescriptionIcon sx={{ fontSize: 13 }} />
+                  )
+                }
                 sx={{
                   borderColor: "rgba(61, 255, 174, 0.25)",
                   color: "#3dffae",
@@ -1048,9 +1086,10 @@ export default function App() {
                   height: 28,
                   px: 1.2,
                   "&:hover": { borderColor: "#3dffae", bgcolor: "rgba(61, 255, 174, 0.08)" },
+                  "&.Mui-disabled": { borderColor: "rgba(61, 255, 174, 0.15)", color: "#52685e" },
                 }}
               >
-                Export PDF
+                {reportDownload.loading ? "Exporting…" : "Export PDF"}
               </Button>
             )}
 
@@ -1389,8 +1428,25 @@ export default function App() {
                   <Box sx={{ p: 2.5, flex: 1, overflowY: "auto" }}>
                     <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 2 }}>
                       <Typography variant="subtitle1" sx={{ fontWeight: 700, color: "#eefaf4" }}>Evidence-Linked Investigation Report</Typography>
-                      <Button variant="contained" href={`/api/cases/${active}/report`} target="_blank" startIcon={<DescriptionIcon sx={{ fontSize: 14 }} />} sx={{ bgcolor: "#3dffae", color: "#020806", fontWeight: 700 }}>
-                        Download PDF Report
+                      <Button
+                        variant="contained"
+                        onClick={handleDownloadReport}
+                        disabled={reportDownload.loading}
+                        startIcon={
+                          reportDownload.loading ? (
+                            <CircularProgress size={14} sx={{ color: "#020806" }} />
+                          ) : (
+                            <DescriptionIcon sx={{ fontSize: 14 }} />
+                          )
+                        }
+                        sx={{
+                          bgcolor: "#3dffae",
+                          color: "#020806",
+                          fontWeight: 700,
+                          "&.Mui-disabled": { bgcolor: "rgba(61, 255, 174, 0.2)", color: "#52685e" },
+                        }}
+                      >
+                        {reportDownload.loading ? "Generating…" : "Download PDF Report"}
                       </Button>
                     </Stack>
                     <Paper sx={{ p: 2.5, bgcolor: "#050f0b", border: "1px solid rgba(61, 255, 174, 0.12)", borderRadius: "10px" }}>
@@ -1565,6 +1621,24 @@ export default function App() {
         setLlmTestMsg={setLlmTestMsg}
         api={api}
       />
+
+      {/* Report download error surfacing (401 session expiry, 403 permission,
+          server failures) — never rendered as a downloaded PDF. */}
+      <Snackbar
+        open={Boolean(reportDownload.error)}
+        autoHideDuration={6000}
+        onClose={() => setReportDownload((s) => ({ ...s, error: null }))}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+      >
+        <Alert
+          severity="error"
+          variant="filled"
+          onClose={() => setReportDownload((s) => ({ ...s, error: null }))}
+          sx={{ width: "100%" }}
+        >
+          {reportDownload.error}
+        </Alert>
+      </Snackbar>
     </Box>
   );
 }
