@@ -238,8 +238,6 @@ export default function Home({ onNavigate }) {
         <span>Secure Investigation Environment</span>
         <span>•</span>
         <span>Air-Gapped Local LLM (llama3.2:3b)</span>
-        <span>•</span>
-        <a href="/DFIS_Complete_Forensic_Evidence.zip" download style={{ color: "#3dffae", textDecoration: "none", fontWeight: 700 }}>Download Evidence (.ZIP)</a>
       </footer>
     </div>
   );
