@@ -7,9 +7,20 @@ import {
   Activity,
   LockKeyhole,
 } from "lucide-react";
+import { useAuth } from "./auth/AuthContext.jsx";
 import "./Home.css";
 
 export default function Home({ onNavigate }) {
+  // Subscribe to the shared authentication state so this header re-renders on
+  // login, logout, session restore and 401-driven session invalidation.
+  const auth = useAuth() || {};
+  const { isAuthenticated, currentUser, logout } = auth;
+
+  const isSignedIn = Boolean(isAuthenticated && currentUser);
+  const identityLabel = isSignedIn
+    ? String(currentUser.name || currentUser.username || "").trim()
+    : "";
+
   return (
     <div className="dfis-home">
       {/* Background ambient lighting effects */}
@@ -39,13 +50,38 @@ export default function Home({ onNavigate }) {
         </button>
 
         <div className="header-actions">
-          <button
-            type="button"
-            onClick={() => onNavigate("signin")}
-            className="header-signin"
-          >
-            Sign in
-          </button>
+          {isSignedIn ? (
+            <div
+              className="header-session"
+              data-testid="home-session-indicator"
+              role="status"
+              aria-label="Authenticated session"
+            >
+              <span className="session-dot" aria-hidden="true" />
+              <span className="session-state">Signed in</span>
+              <span className="session-user" title={identityLabel}>
+                {identityLabel}
+              </span>
+              <span className="session-role">{currentUser.role}</span>
+              <button
+                type="button"
+                className="header-signout"
+                onClick={() => {
+                  if (typeof logout === "function") logout();
+                }}
+              >
+                Sign out
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onNavigate("signin")}
+              className="header-signin"
+            >
+              Sign in
+            </button>
+          )}
 
           <button
             type="button"
@@ -202,8 +238,6 @@ export default function Home({ onNavigate }) {
         <span>Secure Investigation Environment</span>
         <span>•</span>
         <span>Air-Gapped Local LLM (llama3.2:3b)</span>
-        <span>•</span>
-        <a href="/DFIS_Complete_Forensic_Evidence.zip" download style={{ color: "#3dffae", textDecoration: "none", fontWeight: 700 }}>Download Evidence (.ZIP)</a>
       </footer>
     </div>
   );

@@ -127,7 +127,9 @@ function formatUserProfile(user) {
   };
 }
 
-const AuthContext = createContext(null);
+// Exported so regression tests can render the home navigation with an explicit
+// authenticated / signed-out context value (same context the provider supplies).
+export const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [token, setToken] = useState(() => getStoredToken());
@@ -316,7 +318,18 @@ export function AuthProvider({ children }) {
     const activeToken = token || getStoredToken();
     const uname = currentUser?.username || "user";
 
-    // Call backend revocation (best-effort)
+    // 1. Clear local session state FIRST so the signed-out UI (e.g. the home
+    //    page "Sign in" action) is restored immediately and cannot be left
+    //    showing a stale identity while the revocation request is in flight.
+    clearStoredToken();
+    setToken(null);
+    setCurrentUser(null);
+    setExpiresAt(null);
+
+    addAuditLog("LOGOUT", "AUTHENTICATION", uname, `User logged out of workstation session`);
+
+    // 2. Best-effort backend revocation using the captured token. The local
+    //    session is already cleared above regardless of the outcome.
     if (activeToken) {
       try {
         await fetch("/api/auth/logout", {
@@ -327,14 +340,6 @@ export function AuthProvider({ children }) {
         console.warn("Backend logout notification failed:", err);
       }
     }
-
-    // Always clear local session state regardless of backend response
-    clearStoredToken();
-    setToken(null);
-    setCurrentUser(null);
-    setExpiresAt(null);
-
-    addAuditLog("LOGOUT", "AUTHENTICATION", uname, `User logged out of workstation session`);
   };
 
   const refreshUser = async () => {

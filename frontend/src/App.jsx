@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Alert,
   AppBar,
   Box,
   Button,
@@ -9,6 +10,7 @@ import {
   IconButton,
   LinearProgress,
   Paper,
+  Snackbar,
   Stack,
   Tab,
   Table,
@@ -58,6 +60,8 @@ import UserManagementModal from "./auth/UserManagementModal.jsx";
 import { useAuth } from "./auth/AuthContext.jsx";
 import { NewCaseModal, IngestModal, AcquireModal, LlmConfigModal } from "./components/Modals.jsx";
 import { escapeHtml, riskClass, sourceColor, formatClassification, parseForensicAnswer } from "./utils/forensicParser.js";
+import { filterTimelineForCase, createLoadSequencer } from "./utils/caseTimeline.js";
+import { downloadCaseReport, reportErrorMessage } from "./utils/reportDownload.js";
 import { api } from "./utils/api.js";
 
 async function queryLocalOllamaFromBrowser(baseUrl, model, messages, temperature = 0.1) {
@@ -122,6 +126,13 @@ export default function App() {
   const [active, setActive] = useState(null);
   const [detail, setDetail] = useState(null);
   const [timeline, setTimeline] = useState([]);
+  // Case-scoped timeline load state for the CURRENT selection:
+  //   idle → no case selected | loading → fetching | ready → data shown | error → fetch failed
+  const [timelineStatus, setTimelineStatus] = useState("idle");
+  const [timelineError, setTimelineError] = useState(null);
+  // Authenticated PDF report download: in-progress flag + user-facing error
+  // (loading state, duplicate-click guard and error surfacing).
+  const [reportDownload, setReportDownload] = useState({ loading: false, error: null });
   const [evidenceList, setEvidenceList] = useState([]);
   const [graph, setGraph] = useState({ nodes: [], edges: [] });
   const [inv, setInv] = useState(null);
@@ -230,6 +241,16 @@ export default function App() {
   const netInst = useRef(null);
   const tableContainerRef = useRef(null);
 
+  // Request sequencer for case-scoped loads (see utils/caseTimeline.js):
+  // guarantees a late response from a previously selected case can never
+  // overwrite the case that was selected afterwards.
+  const loadSeqRef = useRef(null);
+  if (!loadSeqRef.current) loadSeqRef.current = createLoadSequencer();
+
+  // Cleanup on unmount: invalidate outstanding requests so no late response
+  // can write state after the workspace has been torn down.
+  useEffect(() => () => loadSeqRef.current.dispose(), []);
+
   const loadCases = async () => {
     try {
       const r = await api("/api/cases").then((x) => x.json());
@@ -246,18 +267,46 @@ export default function App() {
 
   const loadCase = async (id) => {
     if (!id) return;
+    // Request sequencing: every load supersedes the in-flight one, so a late
+    // response from a previously selected case can never overwrite this case.
+    const seq = loadSeqRef.current.begin();
+    if (seq < 0) return; // sequencer disposed (workspace unmounted)
     setBusy(true);
     try {
-      const [d, t, evs, g, invr, recr] = await Promise.all([
+      const [d, tRes, evs, g, invr, recr] = await Promise.all([
         api(`/api/cases/${id}`).then((x) => x.json()).catch(() => null),
-        api(`/api/cases/${id}/timeline`).then((x) => x.json()).catch(() => []),
+        // Timeline failures must surface as an explicit error state instead of
+        // silently degrading to an empty list (which is indistinguishable from
+        // a case that genuinely has no events).
+        api(`/api/cases/${id}/timeline`)
+          .then((x) => x.json())
+          .then((data) => ({ ok: true, data }))
+          .catch((err) => ({ ok: false, error: err })),
         api(`/api/cases/${id}/evidence`).then((x) => x.json()).catch(() => []),
         api(`/api/cases/${id}/graph`).then((x) => x.json()).catch(() => ({ nodes: [], edges: [] })),
         api(`/api/cases/${id}/investigation`).then((x) => x.json()).catch(() => null),
         api(`/api/cases/${id}/recommendations`).then((x) => x.json()).catch(() => []),
       ]);
+      // A newer selection/load started while this one was in flight → discard
+      // the whole response (out-of-order protection).
+      if (!loadSeqRef.current.isCurrent(seq)) return;
+
       if (d) setDetail(d);
-      setTimeline(Array.isArray(t) ? t : []);
+      if (tRes.ok) {
+        // Defense in depth: only events attributed to this case are stored.
+        setTimeline(filterTimelineForCase(Array.isArray(tRes.data) ? tRes.data : [], id));
+        setTimelineStatus("ready");
+        setTimelineError(null);
+      } else {
+        setTimeline([]);
+        setTimelineStatus("error");
+        setTimelineError(
+          tRes.error?.message ||
+            (typeof tRes.error?.status === "number"
+              ? `Timeline request failed (HTTP ${tRes.error.status}).`
+              : "Timeline request failed.")
+        );
+      }
       setEvidenceList(Array.isArray(evs) ? evs : []);
       setGraph(g || { nodes: [], edges: [] });
       setInv(invr);
@@ -271,9 +320,13 @@ export default function App() {
         addAuditLog("CASE_ACCESSED", "CASE", d.case_number, `Loaded investigation workspace for ${d.title}`);
       }
     } catch (err) {
+      if (!loadSeqRef.current.isCurrent(seq)) return;
       console.error("Failed to load case detail:", err);
+      setTimeline([]);
+      setTimelineStatus("error");
+      setTimelineError(err?.message || "Failed to load the case timeline.");
     } finally {
-      setBusy(false);
+      if (loadSeqRef.current.isCurrent(seq)) setBusy(false);
     }
   };
 
@@ -298,12 +351,40 @@ export default function App() {
       setCases([]);
       setActive(null);
       setDetail(null);
+      setTimeline([]);
+      setTimelineStatus("idle");
+      setTimelineError(null);
       setLlmStatus(null);
     }
   }, [isAuthenticated]);
 
+  // CASE SELECTION — immediate case isolation (Step 2)
+  // `active` only changes when the user selects a different case, so every
+  // piece of case-scoped state currently on screen belongs to the PREVIOUS
+  // case. Drop all of it synchronously — before any network request starts —
+  // then load the new case. The previous case's timeline can therefore never
+  // be displayed (even transiently) under the new selection.
   useEffect(() => {
-    if (active) loadCase(active);
+    if (!active) {
+      setTimelineStatus("idle");
+      setTimelineError(null);
+      return;
+    }
+    setDetail(null);
+    setTimeline([]);
+    setEvidenceList([]);
+    setGraph({ nodes: [], edges: [] });
+    setInv(null);
+    setRecs([]);
+    setSelectedEvent(null);
+    setAnswer("");
+    setGenerator(null);
+    setAnswerMeta(null);
+    setSearch("");
+    setTimelineStatus("loading");
+    setTimelineError(null);
+
+    loadCase(active);
   }, [active]);
 
   // Synchronized Selection Handler (Timeline ↔ Table ↔ AI Copilot)
@@ -325,9 +406,27 @@ export default function App() {
 
   // Vis Timeline initialization with Black & Emerald theme & Structured Lane Headers
   useEffect(() => {
-    if (!tlRef.current || tab !== 0 || currentView !== "workspace") return;
+    const canvasMounted = Boolean(tlRef.current) && tab === 0 && currentView === "workspace";
+    if (!canvasMounted) {
+      // Canvas not on screen (other tab / view): tear the instance down so no
+      // previous case's markers or lanes can survive a case switch.
+      if (tlInst.current) {
+        try { tlInst.current.destroy(); } catch {}
+        tlInst.current = null;
+      }
+      return;
+    }
     try {
-      const filtered = (timeline || []).filter((e) => e && e.timestamp);
+      // ALWAYS destroy the previous instance first — including when the newly
+      // selected case has zero events — otherwise the previous case's markers
+      // and correlation lanes stay on screen until the new data renders.
+      if (tlInst.current) {
+        try { tlInst.current.destroy(); } catch {}
+        tlInst.current = null;
+      }
+      tlRef.current.replaceChildren();
+
+      const filtered = filterTimelineForCase(timeline, active).filter((e) => e && e.timestamp);
       if (!filtered.length) return;
 
       const sourceLabels = {
@@ -363,9 +462,6 @@ export default function App() {
         })
       );
 
-      if (tlInst.current) {
-        try { tlInst.current.destroy(); } catch {}
-      }
       tlInst.current = new Timeline(tlRef.current, items, groups, {
         stack: true,
         stackSubgroups: true,
@@ -388,7 +484,7 @@ export default function App() {
     } catch (err) {
       console.warn("Timeline init error:", err);
     }
-  }, [timeline, tab, currentView]);
+  }, [timeline, tab, currentView, active]);
 
   // Vis Network Graph initialization
   useEffect(() => {
@@ -636,8 +732,48 @@ export default function App() {
   }, [userAccessibleCases, caseSearch]);
 
   const risk = inv?.risk_score || finding?.risk_score || 0;
-  const isCaseAuthorized = detail ? hasCaseAccess(detail.case_number) : true;
+
+  // Case identity for the CURRENT selection. While the selected case is still
+  // loading (detail === null) we fall back to the case-list summary of the
+  // selected case, so the workspace header and guards always name the case the
+  // user picked — never the previously selected one.
+  const selectedCaseSummary = useMemo(
+    () => cases.find((c) => c.id === active) || null,
+    [cases, active]
+  );
+  const headerCase = detail && detail.id === active ? detail : selectedCaseSummary;
+
+  // RBAC guard evaluated against the SELECTED case (same rule as before, but
+  // no longer able to read a stale detail record from the previous case).
+  const isCaseAuthorized = headerCase ? hasCaseAccess(headerCase.case_number) : true;
   const isAdmin = currentUser?.role === "ADMIN";
+
+  // AUTHENTICATED REPORT DOWNLOAD (replaces the raw <a href> navigation that
+  // could never carry the Authorization header and always received401).
+  const handleDownloadReport = async () => {
+    // Duplicate-click guard: ignore clicks while a download is in progress.
+    if (reportDownload.loading || !active) return;
+    setReportDownload({ loading: true, error: null });
+    try {
+      const result = await downloadCaseReport(active);
+      // Audit entry is recorded only after a successful export (no false
+      // "exported" records for failed/forbidden downloads).
+      addAuditLog(
+        "REPORT_EXPORTED",
+        "REPORT",
+        headerCase?.case_number,
+        `Exported investigation report PDF (${result.filename})`
+      );
+      setReportDownload({ loading: false, error: null });
+    } catch (err) {
+      //401 → the api() helper already ran the session-expiry handler;
+      //403 and server errors surface as a clear message (never as a PDF).
+      setReportDownload({
+        loading: false,
+        error: reportErrorMessage(err, headerCase?.case_number),
+      });
+    }
+  };
 
   // INITIAL AUTH LOADING SCREEN
   if (isLoading) {
@@ -847,12 +983,12 @@ export default function App() {
             </Typography>
           </Stack>
 
-          {/* Active Case Context Banner */}
-          {detail && (
+          {/* Active Case Context Banner — always the SELECTED case's identity */}
+          {headerCase && (
             <Stack direction="row" spacing={1.2} alignItems="center" sx={{ display: { xs: "none", md: "flex" } }}>
               <Chip
                 size="small"
-                label={detail.case_number}
+                label={headerCase.case_number}
                 sx={{
                   fontFamily: "JetBrains Mono, monospace",
                   fontSize: 10.5,
@@ -864,11 +1000,11 @@ export default function App() {
                 }}
               />
               <Typography variant="body2" sx={{ color: "#eefaf4", fontWeight: 700, fontSize: 12.5, maxWidth: 300, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {detail.title}
+                {headerCase.title}
               </Typography>
               <span style={{ color: "#2a4a3a" }}>•</span>
               <Typography variant="caption" sx={{ color: "#8fa89d", fontSize: 11, fontFamily: "JetBrains Mono" }}>
-                {timeline.length} ARTIFACTS
+                {timelineStatus === "loading" ? "LOADING TIMELINE…" : `${timeline.length} ARTIFACTS`}
               </Typography>
               <span style={{ color: "#2a4a3a" }}>•</span>
               <Chip
@@ -933,10 +1069,15 @@ export default function App() {
               <Button
                 variant="outlined"
                 size="small"
-                href={`/api/cases/${active}/report`}
-                target="_blank"
-                onClick={() => addAuditLog("REPORT_EXPORTED", "REPORT", detail?.case_number, "Exported investigation report PDF")}
-                startIcon={<DescriptionIcon sx={{ fontSize: 13 }} />}
+                onClick={handleDownloadReport}
+                disabled={reportDownload.loading}
+                startIcon={
+                  reportDownload.loading ? (
+                    <CircularProgress size={12} sx={{ color: "#3dffae" }} />
+                  ) : (
+                    <DescriptionIcon sx={{ fontSize: 13 }} />
+                  )
+                }
                 sx={{
                   borderColor: "rgba(61, 255, 174, 0.25)",
                   color: "#3dffae",
@@ -945,9 +1086,10 @@ export default function App() {
                   height: 28,
                   px: 1.2,
                   "&:hover": { borderColor: "#3dffae", bgcolor: "rgba(61, 255, 174, 0.08)" },
+                  "&.Mui-disabled": { borderColor: "rgba(61, 255, 174, 0.15)", color: "#52685e" },
                 }}
               >
-                Export PDF
+                {reportDownload.loading ? "Exporting…" : "Export PDF"}
               </Button>
             )}
 
@@ -1049,7 +1191,7 @@ export default function App() {
                   "& .MuiTabs-indicator": { bgcolor: "#3dffae", height: 2.5 },
                 }}
               >
-                <Tab icon={<TimelineIcon sx={{ fontSize: 15 }} />} iconPosition="start" label={`Timeline (${timeline.length})`} />
+                <Tab icon={<TimelineIcon sx={{ fontSize: 15 }} />} iconPosition="start" label={timelineStatus === "loading" ? "Timeline (…)" : `Timeline (${timeline.length})`} />
                 <Tab icon={<HubIcon sx={{ fontSize: 15 }} />} iconPosition="start" label="Graph" />
                 <Tab icon={<FolderZipIcon sx={{ fontSize: 15 }} />} iconPosition="start" label={`Evidence (${evidenceList.length})`} />
                 <Tab icon={<SecurityIcon sx={{ fontSize: 15 }} />} iconPosition="start" label="AI Investigation" />
@@ -1068,7 +1210,7 @@ export default function App() {
                   Case Access Restricted
                 </Typography>
                 <Typography variant="body2" sx={{ color: "#8fa89d", maxWidth: 440, mx: "auto", mt: 1 }}>
-                  Your persona (<b>{currentUser.name}</b> · <code>{currentUser.role}</code>) does not have authorization to examine investigation <b>{detail?.case_number}</b>.
+                  Your persona (<b>{currentUser.name}</b> · <code>{currentUser.role}</code>) does not have authorization to examine investigation <b>{headerCase?.case_number}</b>.
                 </Typography>
                 <Button
                   variant="outlined"
@@ -1088,6 +1230,11 @@ export default function App() {
                   <TimelineWorkspace
                     timeline={timeline}
                     filteredTimeline={filteredTimeline}
+                    caseId={active}
+                    caseNumber={headerCase?.case_number}
+                    status={timelineStatus}
+                    errorMessage={timelineError}
+                    onRetry={() => loadCase(active)}
                     search={search}
                     setSearch={setSearch}
                     sourceFilter={sourceFilter}
@@ -1281,14 +1428,31 @@ export default function App() {
                   <Box sx={{ p: 2.5, flex: 1, overflowY: "auto" }}>
                     <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 2 }}>
                       <Typography variant="subtitle1" sx={{ fontWeight: 700, color: "#eefaf4" }}>Evidence-Linked Investigation Report</Typography>
-                      <Button variant="contained" href={`/api/cases/${active}/report`} target="_blank" startIcon={<DescriptionIcon sx={{ fontSize: 14 }} />} sx={{ bgcolor: "#3dffae", color: "#020806", fontWeight: 700 }}>
-                        Download PDF Report
+                      <Button
+                        variant="contained"
+                        onClick={handleDownloadReport}
+                        disabled={reportDownload.loading}
+                        startIcon={
+                          reportDownload.loading ? (
+                            <CircularProgress size={14} sx={{ color: "#020806" }} />
+                          ) : (
+                            <DescriptionIcon sx={{ fontSize: 14 }} />
+                          )
+                        }
+                        sx={{
+                          bgcolor: "#3dffae",
+                          color: "#020806",
+                          fontWeight: 700,
+                          "&.Mui-disabled": { bgcolor: "rgba(61, 255, 174, 0.2)", color: "#52685e" },
+                        }}
+                      >
+                        {reportDownload.loading ? "Generating…" : "Download PDF Report"}
                       </Button>
                     </Stack>
                     <Paper sx={{ p: 2.5, bgcolor: "#050f0b", border: "1px solid rgba(61, 255, 174, 0.12)", borderRadius: "10px" }}>
-                      <Typography variant="h6" sx={{ color: "#3dffae", fontWeight: 700 }}>{detail?.title}</Typography>
+                      <Typography variant="h6" sx={{ color: "#3dffae", fontWeight: 700 }}>{headerCase?.title}</Typography>
                       <Typography variant="body2" sx={{ color: "#8fa89d", my: 1, fontFamily: "JetBrains Mono, monospace", fontSize: 11.5 }}>
-                        Case: {detail?.case_number} | Examiner: {detail?.investigator} | Status: {detail?.status}
+                        Case: {headerCase?.case_number} | Examiner: {headerCase?.investigator} | Status: {headerCase?.status}
                       </Typography>
                       <Divider sx={{ my: 1.5, borderColor: "rgba(61, 255, 174, 0.1)" }} />
                       <Typography variant="subtitle2" sx={{ fontWeight: 700, color: "#eefaf4" }}>Summary Finding:</Typography>
@@ -1377,7 +1541,7 @@ export default function App() {
             onOpenSettings={() => setLlmModal(true)}
             selectedEvent={selectedEvent}
             setSelectedEvent={setSelectedEvent}
-            caseNumber={detail?.case_number}
+            caseNumber={headerCase?.case_number}
             artifactCount={timeline.length}
           />
 
@@ -1457,6 +1621,24 @@ export default function App() {
         setLlmTestMsg={setLlmTestMsg}
         api={api}
       />
+
+      {/* Report download error surfacing (401 session expiry, 403 permission,
+          server failures) — never rendered as a downloaded PDF. */}
+      <Snackbar
+        open={Boolean(reportDownload.error)}
+        autoHideDuration={6000}
+        onClose={() => setReportDownload((s) => ({ ...s, error: null }))}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+      >
+        <Alert
+          severity="error"
+          variant="filled"
+          onClose={() => setReportDownload((s) => ({ ...s, error: null }))}
+          sx={{ width: "100%" }}
+        >
+          {reportDownload.error}
+        </Alert>
+      </Snackbar>
     </Box>
   );
 }

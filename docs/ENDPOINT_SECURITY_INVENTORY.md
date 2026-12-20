@@ -33,7 +33,6 @@ Automated audit generated directly from FastAPI router registration.
 | `GET` | `/api/detections/rules` | **NO** | None (Public) | N/A (Global / Non-case) | Forensic detection rule catalog (permits pre-login inspection of standard Sigma/YARA rule sets). |
 | `POST` | `/api/detections/rules` | **YES** | admin, examiner | N/A (Global / Non-case) | Authenticated & RBAC Enforced. |
 | `POST` | `/api/detections/rules/validate` | **NO** | None (Public) | N/A (Global / Non-case) | Stateless rule syntax validator (no database mutations or forensic data access). |
-| `GET` | `/api/evidence/sample-package` | **YES** | admin, analyst, examiner, investigator, viewer | N/A (Global / Non-case) | Authenticated & RBAC Enforced. |
 | `GET` | `/api/health` | **NO** | None (Public) | N/A (Global / Non-case) | Public service liveness probe for container orchestrators and load balancers. |
 | `POST` | `/api/llm/config` | **YES** | admin, examiner | N/A (Global / Non-case) | Authenticated & RBAC Enforced. |
 | `GET` | `/api/llm/status` | **YES** | admin, analyst, examiner, investigator, viewer | N/A (Global / Non-case) | Authenticated & RBAC Enforced. |

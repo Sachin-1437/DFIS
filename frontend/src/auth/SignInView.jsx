@@ -23,7 +23,7 @@ import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import { useAuth } from "./AuthContext.jsx";
 
 export default function SignInView({ onNavigate }) {
-  const { isDemoMode, presetUsers, login, currentUser, authConfig } = useAuth();
+  const { isDemoMode, presetUsers, login, currentUser } = useAuth();
   const [selectedPreset, setSelectedPreset] = useState(currentUser || (isDemoMode && presetUsers?.length > 0 ? presetUsers[0] : null));
   const [username, setUsername] = useState(currentUser?.username || (isDemoMode && selectedPreset?.username ? selectedPreset.username : ""));
   const [password, setPassword] = useState("");
@@ -471,7 +471,7 @@ export default function SignInView({ onNavigate }) {
                 textDecoration: "underline",
               }}
             >
-              {authConfig?.registration_enabled ? "Register New Account" : "Account Provisioning Info"}
+              Sign Up
             </button>
           </Stack>
         </Paper>

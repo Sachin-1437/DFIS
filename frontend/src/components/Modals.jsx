@@ -85,18 +85,7 @@ export function IngestModal({ ingestModal, onClose }) {
           >
             Download Container (.ZIP)
           </Button>
-        ) : (
-          <Button
-            component="a"
-            href="/DFIS_Complete_Forensic_Evidence.zip"
-            download
-            variant="outlined"
-            size="small"
-            sx={{ borderColor: "rgba(61, 255, 174, 0.3)", color: "#3dffae", fontSize: 11 }}
-          >
-            Download Package (.ZIP)
-          </Button>
-        )}
+        ) : null}
         <Button onClick={onClose} variant="contained" sx={{ bgcolor: "#3dffae", color: "#020806", fontWeight: 700 }}>Done</Button>
       </DialogActions>
     </Dialog>
@@ -187,15 +176,6 @@ export function AcquireModal({ open, onClose, acquireMode, setAcquireMode, polic
         </Box>
       </DialogContent>
       <DialogActions sx={{ bgcolor: "#08140f", borderTop: "1px solid rgba(61, 255, 174, 0.1)", p: 2, justifyContent: "space-between" }}>
-        <Button
-          component="a"
-          href="/DFIS_Complete_Forensic_Evidence.zip"
-          download
-          variant="outlined"
-          sx={{ borderColor: "rgba(61, 255, 174, 0.3)", color: "#3dffae", fontSize: 11 }}
-        >
-          Download Sample Package (.ZIP)
-        </Button>
         <Stack direction="row" spacing={1}>
           <Button onClick={onClose} sx={{ color: "#8fa89d" }}>Cancel</Button>
           <Button onClick={onExecute} variant="contained" sx={{ bgcolor: "#3dffae", color: "#020806", fontWeight: 800 }}>

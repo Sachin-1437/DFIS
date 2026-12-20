@@ -1,8 +1,9 @@
-import React from "react";
+import React, { useMemo } from "react";
 import {
   Box,
   Button,
   Chip,
+  CircularProgress,
   IconButton,
   InputAdornment,
   Stack,
@@ -24,11 +25,19 @@ import ZoomOutIcon from "@mui/icons-material/ZoomOut";
 import CenterFocusStrongIcon from "@mui/icons-material/CenterFocusStrong";
 import VisibilityIcon from "@mui/icons-material/Visibility";
 import CloseIcon from "@mui/icons-material/Close";
+import WarningAmberIcon from "@mui/icons-material/WarningAmber";
+import InboxIcon from "@mui/icons-material/Inbox";
 import { sourceColor } from "../utils/forensicParser.js";
+import { filterTimelineForCase } from "../utils/caseTimeline.js";
 
 export default function TimelineWorkspace({
   timeline,
   filteredTimeline,
+  caseId,
+  caseNumber,
+  status = "ready",
+  errorMessage = null,
+  onRetry,
   search,
   setSearch,
   sourceFilter,
@@ -43,6 +52,23 @@ export default function TimelineWorkspace({
   onUploadFile,
   onOpenInspector,
 }) {
+  // Case isolation (defense in depth): regardless of what the parent passes in,
+  // only events attributed to the currently selected case are ever rendered in
+  // the visual timeline lanes or the event log.
+  const visibleTimeline = useMemo(
+    () => filterTimelineForCase(timeline, caseId),
+    [timeline, caseId]
+  );
+  const visibleFiltered = useMemo(
+    () => filterTimelineForCase(filteredTimeline, caseId),
+    [filteredTimeline, caseId]
+  );
+
+  const caseLabel = caseNumber || "the selected case";
+  const hasVisibleEvents = visibleTimeline.length > 0;
+  const showStateOverlay =
+    status === "idle" || status === "loading" || status === "error" || !hasVisibleEvents;
+
   const handleZoomIn = () => {
     if (tlInst && tlInst.current) {
       try {
@@ -125,7 +151,7 @@ export default function TimelineWorkspace({
             <Chip
               key={src}
               size="small"
-              label={src === "all" ? `All (${timeline.length})` : src.replace("_", " ")}
+              label={src === "all" ? `All (${visibleTimeline.length})` : src.replace("_", " ")}
               clickable
               onClick={() => setSourceFilter(src)}
               sx={{
@@ -177,23 +203,6 @@ export default function TimelineWorkspace({
           >
             Import
             <input hidden type="file" onChange={(e) => e.target.files[0] && onUploadFile(e.target.files[0])} />
-          </Button>
-          <Button
-            size="small"
-            variant="outlined"
-            component="a"
-            href="/DFIS_Complete_Forensic_Evidence.zip"
-            download
-            sx={{
-              fontSize: 10.5,
-              height: 26,
-              px: 1,
-              borderColor: "rgba(61, 255, 174, 0.15)",
-              color: "#8fa89d",
-              "&:hover": { color: "#3dffae", borderColor: "#3dffae" },
-            }}
-          >
-            Sample .ZIP
           </Button>
         </Stack>
       </Box>
@@ -276,6 +285,96 @@ export default function TimelineWorkspace({
 
         {/* Vis Timeline Canvas */}
         <Box ref={tlRef} sx={{ width: "100%", flex: 1, minHeight: 0 }} />
+
+        {/* CASE-TRANSITION STATE OVERLAY
+            Rendered whenever the selected case is loading, failed, empty or idle.
+            It covers the canvas so no markers/lanes of a previously selected
+            case can remain visible, and it always names the selected case. */}
+        {showStateOverlay && (
+          <Box
+            className="timeline-state-overlay"
+            data-testid="timeline-state-overlay"
+            sx={{
+              position: "absolute",
+              inset: 0,
+              zIndex: 2,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 1,
+              px: 3,
+              textAlign: "center",
+              bgcolor: "rgba(5, 15, 11, 0.94)",
+              borderBottom: "1px solid rgba(61, 255, 174, 0.12)",
+            }}
+          >
+            {status === "loading" && (
+              <>
+                <CircularProgress size={26} sx={{ color: "#3dffae" }} />
+                <Typography variant="body2" sx={{ color: "#eefaf4", fontWeight: 700, fontSize: 12.5 }}>
+                  Loading timeline for <b style={{ color: "#3dffae" }}>{caseLabel}</b>…
+                </Typography>
+                <Typography variant="caption" sx={{ color: "#8fa89d", fontSize: 11 }}>
+                  The previously selected case's events have been cleared and will not be displayed.
+                </Typography>
+              </>
+            )}
+
+            {status === "error" && (
+              <>
+                <WarningAmberIcon sx={{ color: "#ff6565", fontSize: 30 }} />
+                <Typography variant="body2" sx={{ color: "#ff6565", fontWeight: 700, fontSize: 12.5 }}>
+                  Timeline unavailable for <b>{caseLabel}</b>
+                </Typography>
+                <Typography variant="caption" sx={{ color: "#8fa89d", fontSize: 11, maxWidth: 460 }}>
+                  {errorMessage || "The timeline request failed. No events from any other case are shown."}
+                </Typography>
+                {typeof onRetry === "function" && (
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    onClick={() => onRetry()}
+                    data-testid="timeline-retry"
+                    sx={{
+                      mt: 0.5,
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      height: 26,
+                      px: 1.4,
+                      borderColor: "rgba(255, 101, 101, 0.4)",
+                      color: "#ff6565",
+                      "&:hover": { borderColor: "#ff6565", bgcolor: "rgba(255, 101, 101, 0.08)" },
+                    }}
+                  >
+                    Retry
+                  </Button>
+                )}
+              </>
+            )}
+
+            {status === "ready" && !hasVisibleEvents && (
+              <>
+                <InboxIcon sx={{ color: "#52685e", fontSize: 30 }} />
+                <Typography variant="body2" sx={{ color: "#eefaf4", fontWeight: 700, fontSize: 12.5 }}>
+                  No timeline events for <b style={{ color: "#3dffae" }}>{caseLabel}</b>
+                </Typography>
+                <Typography variant="caption" sx={{ color: "#8fa89d", fontSize: 11, maxWidth: 460 }}>
+                  This case has no parsed forensic artifacts yet, so its timeline is empty.
+                </Typography>
+              </>
+            )}
+
+            {status === "idle" && (
+              <>
+                <InboxIcon sx={{ color: "#52685e", fontSize: 30 }} />
+                <Typography variant="body2" sx={{ color: "#8fa89d", fontWeight: 700, fontSize: 12.5 }}>
+                  Select a case to view its forensic timeline
+                </Typography>
+              </>
+            )}
+          </Box>
+        )}
       </Box>
 
       {/* 3. REDESIGNED SELECTED EVENT CONTEXT CARD (Strong, high-contrast, height ~46px) */}
@@ -398,7 +497,7 @@ export default function TimelineWorkspace({
           </Typography>
           <Chip
             size="small"
-            label={`${filteredTimeline.length} EVENTS`}
+              label={`${visibleFiltered.length} EVENTS`}
             sx={{
               height: 18,
               fontSize: 9.5,
@@ -438,7 +537,22 @@ export default function TimelineWorkspace({
             </TableRow>
           </TableHead>
           <TableBody>
-            {filteredTimeline.map((e) => {
+            {visibleFiltered.length === 0 && (
+              <TableRow data-testid="timeline-empty-row">
+                <TableCell colSpan={6} align="center" sx={{ py: 4, color: "#8fa89d", fontSize: 12, borderBottom: "1px solid rgba(61, 255, 174, 0.06)" }}>
+                  {status === "loading"
+                    ? `Loading events for ${caseLabel}…`
+                    : status === "error"
+                    ? errorMessage || "The timeline request failed. No events are displayed."
+                    : status === "idle"
+                    ? "Select a case to view its forensic timeline."
+                    : hasVisibleEvents
+                    ? "No events match the current search or source filter."
+                    : `No timeline events recorded for ${caseLabel}.`}
+                </TableCell>
+              </TableRow>
+            )}
+            {visibleFiltered.map((e) => {
               const isSelected = selectedEvent?.id === e.id;
               return (
                 <TableRow

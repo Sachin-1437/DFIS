@@ -1613,37 +1613,6 @@ def download_evidence(
     )
 
 
-@app.get("/api/evidence/sample-package")
-def generate_sample_package(
-    db: Session = Depends(get_db),
-    identity: AuthenticatedIdentity = Depends(
-        require_role([
-            Role.ADMIN.value,
-            Role.EXAMINER.value,
-            Role.INVESTIGATOR.value,
-            Role.ANALYST.value,
-            Role.VIEWER.value,
-        ])
-    ),
-):
-    """Generate and return a complete verified forensic evidence package ZIP containing all 10 categories."""
-    pkg_file = EVIDENCE_DIR / "DFIS_Complete_Forensic_Evidence.zip"
-    if not pkg_file.is_file():
-        # Generate on the fly
-        import sys
-        sys.path.insert(0, str(Path(__file__).parents[2]))
-        from generate_complete_evidence_zip import build_evidence_package
-        build_evidence_package(pkg_file)
-    digest = sha256_file(pkg_file)
-    return FileResponse(
-        path=str(pkg_file),
-        filename="DFIS_Complete_Forensic_Evidence.zip",
-        media_type="application/zip",
-        headers={"X-Evidence-SHA256": digest},
-    )
-
-
-
 @app.get("/api/cases/{case_id}/timeline")
 def timeline(
     case_id: int,
